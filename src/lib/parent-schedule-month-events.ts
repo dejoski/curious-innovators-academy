@@ -11,34 +11,17 @@ import {
   type ParentScheduleSlotKey,
 } from "@/lib/schedule-slots";
 
-function dateKey(year: number, monthIndex: number, day: number) {
-  return `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-}
-
-function dateOnlyToLocalDate(raw: string): Date | null {
+// Semester boundaries are New York school dates, not instants. Use UTC only
+// for calendar arithmetic so the viewer's timezone cannot shift the date key.
+function schoolDate(raw: string): Date | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
-  const d = new Date(`${raw}T00:00:00`);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-function addDays(d: Date, days: number): Date {
-  const next = new Date(d);
-  next.setDate(next.getDate() + days);
-  return next;
+  const date = new Date(raw + "T00:00:00Z");
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== raw) return null;
+  return date;
 }
 
 function addEvent(target: Record<string, CalendarEvent[]>, key: string, event: CalendarEvent) {
   target[key] = [...(target[key] ?? []), event];
-}
-
-function normalizedClassName(label: string): string {
-  return label
-    .replace(/^Rejected 2nd:\s*/i, "")
-    .replace(/^Rejected:\s*/i, "")
-    .replace(/^2nd:\s*/i, "")
-    .replace(/\s+-\s+(Core|Enrichment)$/i, "")
-    .trim()
-    .toLowerCase();
 }
 
 function cleanClassName(label: string): string {
@@ -50,8 +33,18 @@ function cleanClassName(label: string): string {
     .trim();
 }
 
-function classMap(classes: SchoolClassRow[] = []) {
-  return new Map(classes.map((row) => [normalizedClassName(row.name), row]));
+function classLookup(classes: SchoolClassRow[], semesterId: string) {
+  const byId = new Map<string, SchoolClassRow>();
+  const byName = new Map<string, SchoolClassRow | undefined>();
+  for (const row of classes) {
+    if (row.semesterId !== semesterId) continue;
+    byId.set(row.id, row);
+    const name = cleanClassName(row.name).toLowerCase();
+    // Older badges have no ID. Only a unique title can identify their section.
+    byName.set(name, byName.has(name) ? undefined : row);
+  }
+  return (classId: string | undefined, name: string) =>
+    classId ? byId.get(classId) : byName.get(name.toLowerCase());
 }
 
 function slotLabel(slot: ParentScheduleSlotKey): string {
@@ -67,33 +60,37 @@ export function studentScheduleToMonthEvents(
   classes: SchoolClassRow[] = [],
   semester?: SemesterRow | null,
 ): Record<string, CalendarEvent[]> {
-  if (!row) return {};
-  const start = semester ? dateOnlyToLocalDate(semester.startsOn) : null;
-  const end = semester ? dateOnlyToLocalDate(semester.endsOn) : null;
-  if (!start || !end) return {};
+  if (!row || !semester) return {};
+  const start = schoolDate(semester.startsOn);
+  const end = schoolDate(semester.endsOn);
+  if (!start || !end || start > end) return {};
   const events: Record<string, CalendarEvent[]> = {};
-  const byClassName = classMap(classes);
+  const resolveClass = classLookup(classes, semester.id);
   for (const [slot, weekdays] of Object.entries(SLOT_TO_WEEKDAY) as [ParentScheduleSlotKey, number[]][]) {
-    const badges = row[slot].filter((badge) => badge.tone !== "empty" && badge.label !== "--");
-    if (!badges.length) continue;
-    for (let d = new Date(start); d <= end; d = addDays(d, 1)) {
-      if (!weekdays.includes(d.getDay())) continue;
-      for (const [index, badge] of badges.entries()) {
-        const className = cleanClassName(badge.label);
-        const details = byClassName.get(normalizedClassName(badge.label));
-        const displaySlot = slotLabel(slot);
-        addEvent(events, dateKey(d.getFullYear(), d.getMonth(), d.getDate()), {
-          id: `${row.id}-${slot}-${dateKey(d.getFullYear(), d.getMonth(), d.getDate())}-${index}`,
+    const displaySlot = slotLabel(slot);
+    const lessons = (row[slot] ?? [])
+      .filter((badge) => badge.tone !== "empty" && badge.label !== "--")
+      .map((badge, index) => {
+        const name = cleanClassName(badge.label);
+        const details = resolveClass(badge.classId, name);
+        return {
           time: SLOT_START_TIME[slot],
-          title: className || badge.label,
+          title: details ? cleanClassName(details.name) : name || badge.label,
           type: eventTypeFromBadgeTone(badge.tone),
           description: `${displaySlot} · ${SLOT_START_TIME[slot]} · ${row.name}`,
           sortOrder: PARENT_SCHEDULE_SLOT_DISPLAY_ORDER[slot] + index,
           classDetails: details,
           statusLabel: scheduleBadgeStatusLabel(badge, "calendar"),
           scheduleSlotLabel: displaySlot,
-        });
-      }
+        };
+      });
+    if (!lessons.length) continue;
+    for (const day = new Date(start); day <= end; day.setUTCDate(day.getUTCDate() + 1)) {
+      if (!weekdays.includes(day.getUTCDay())) continue;
+      const key = day.toISOString().slice(0, 10);
+      lessons.forEach((lesson, index) => {
+        addEvent(events, key, { ...lesson, id: `${row.id}-${slot}-${key}-${index}` });
+      });
     }
   }
   return events;
